@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/datarhei/gosrt/congestion"
+	"github.com/datarhei/gosrt/packet"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -289,4 +290,19 @@ func TestPktReorderDistance(t *testing.T) {
 	c.Stats(&s)
 
 	require.Equal(t, uint64(12), s.Interval.PktReorderDistance)
+}
+
+func TestByteRecvLate(t *testing.T) {
+	// The helper passes the packets through a connection, the encryption doesn't matter here
+	u := newUndecryptTest(t)
+	u.c.statistics.headerSize = 44
+
+	u.push(100, packet.EvenKeyEncrypted, "a")
+	u.push(102, packet.EvenKeyEncrypted, "c")
+	u.push(101, packet.EvenKeyEncrypted, "b") // arrives out of order, but in time
+
+	s := u.stats()
+	require.Equal(t, uint64(1), s.PktRecvLate)
+	require.Equal(t, uint64(0), s.PktRecvBelated)
+	require.Equal(t, uint64(1+44), s.ByteRecvLate)
 }
