@@ -87,52 +87,79 @@ func (u *undecryptTest) stats() StatisticsAccumulated {
 
 const invalidKey = packet.PacketEncryption(3) // can't be decrypted
 
-func TestUndecryptedPacketIsDropped(t *testing.T) {
+func TestUndecryptedPacketIsIgnored(t *testing.T) {
 	u := newUndecryptTest(t)
 
 	u.push(100, packet.EvenKeyEncrypted, "a")
 	u.push(101, packet.UnencryptedPacket, "injected")
 	u.push(102, invalidKey, "garbage")
-	u.push(103, packet.EvenKeyEncrypted, "b")
+	u.push(103, packet.EvenKeyEncrypted, "d")
 
-	// As libsrt, they are counted as dropped right away
+	// As libsrt, they are counted as received and as undecrypted, but not as dropped
 	s := u.stats()
 	require.Equal(t, uint64(4), s.PktRecv)
 	require.Equal(t, uint64(2), s.PktRecvUnique)
-	require.Equal(t, uint64(2), s.PktRecvDrop)
 	require.Equal(t, uint64(2), s.PktRecvUndecrypt)
+	require.Equal(t, uint64(0), s.PktRecvDrop)
 
-	// They are neither reported as missing nor do they hold the ACK
+	// They are treated as never received: the gap is reported and holds the ACK
+	require.Equal(t, [][]uint32{{101, 102}}, u.naks)
+	require.Equal(t, uint64(2), s.PktRecvLoss)
+
 	u.recv.Tick(1000)
-	require.Equal(t, uint32(104), u.ack)
-	require.Empty(t, u.naks)
-	require.Empty(t, u.delivered)
+	require.Equal(t, uint32(101), u.ack)
 
-	// Only the decrypted packets are delivered
+	// The retransmissions fill the gap
+	u.push(101, packet.EvenKeyEncrypted, "b")
+	u.push(102, packet.EvenKeyEncrypted, "c")
+
+	u.recv.Tick(2000)
+	require.Equal(t, uint32(104), u.ack)
+
 	u.recv.Tick(undecryptTestLate)
-	require.Equal(t, [][]byte{[]byte("a"), []byte("b")}, u.delivered)
+	require.Equal(t, [][]byte{[]byte("a"), []byte("b"), []byte("c"), []byte("d")}, u.delivered)
 
 	s = u.stats()
-	require.Equal(t, uint64(2), s.PktRecvDrop)
-	require.Equal(t, uint64(0), s.PktRecvLoss)
+	require.Equal(t, uint64(0), s.PktRecvDrop)
 	require.Equal(t, uint64(0), s.PktRecvLost)
-	require.Equal(t, uint64(0), u.recv.Stats().PktBuf)
 }
 
-func TestUndecryptedPacketAfterGap(t *testing.T) {
+func TestInjectedPacketDoesNotReplaceRealPacket(t *testing.T) {
 	u := newUndecryptTest(t)
 
 	u.push(100, packet.EvenKeyEncrypted, "a")
-	u.push(102, packet.UnencryptedPacket, "injected")
+	u.push(101, packet.UnencryptedPacket, "injected") // arrives before the real packet
+	u.push(101, packet.EvenKeyEncrypted, "b")
+	u.push(102, packet.EvenKeyEncrypted, "c")
 
-	// The gap in front of the packet is reported right away, only the missing packet counts as loss
-	require.Equal(t, [][]uint32{{101, 101}}, u.naks)
-	require.Equal(t, uint64(1), u.stats().PktRecvLoss)
+	require.Empty(t, u.naks)
 
-	u.push(103, packet.EvenKeyEncrypted, "b")
-	require.Equal(t, [][]uint32{{101, 101}}, u.naks)
-	require.Equal(t, uint64(1), u.stats().PktRecvLoss)
-	require.Equal(t, uint64(1), u.stats().PktRecvDrop)
+	u.recv.Tick(undecryptTestLate)
+	require.Equal(t, [][]byte{[]byte("a"), []byte("b"), []byte("c")}, u.delivered)
+
+	s := u.stats()
+	require.Equal(t, uint64(1), s.PktRecvUndecrypt)
+	require.Equal(t, uint64(0), s.PktRecvLoss)
+	require.Equal(t, uint64(0), s.PktRecvDrop)
+}
+
+func TestUndecryptedPacketNotRecovered(t *testing.T) {
+	u := newUndecryptTest(t)
+
+	u.push(100, packet.EvenKeyEncrypted, "a")
+	u.push(101, invalidKey, "garbage")
+	u.push(102, packet.EvenKeyEncrypted, "c")
+
+	// Without a retransmission the packet is skipped when it's too late, and only then counted as dropped
+	require.Equal(t, uint64(0), u.stats().PktRecvDrop)
+
+	u.recv.Tick(undecryptTestLate)
+	u.recv.Tick(undecryptTestLate + 10_000)
+	require.Equal(t, [][]byte{[]byte("a"), []byte("c")}, u.delivered)
+
+	s := u.stats()
+	require.Equal(t, uint64(1), s.PktRecvLost)
+	require.Equal(t, uint64(1), s.PktRecvDrop)
 }
 
 func TestUndecryptedPacketsOnly(t *testing.T) {
@@ -143,16 +170,15 @@ func TestUndecryptedPacketsOnly(t *testing.T) {
 		u.push(seq, packet.UnencryptedPacket, "injected")
 	}
 
-	// The connection doesn't stall without any decryptable packet
+	// Nothing has been received after 100, so nothing is reported as missing yet
 	u.recv.Tick(2_000_000)
-	require.Equal(t, uint32(201), u.ack)
+	require.Equal(t, uint32(101), u.ack)
 	require.Empty(t, u.naks)
-	require.Equal(t, uint64(100), u.stats().PktRecvDrop)
+	require.Equal(t, uint64(100), u.stats().PktRecvUndecrypt)
+	require.Equal(t, uint64(101), u.stats().PktRecv)
 
-	// They are part of the receive rate
-	pps, _, _ := u.recv.PacketRate()
-	require.Greater(t, pps, float64(0))
-
+	// The next packet reveals the gap
 	u.push(201, packet.EvenKeyEncrypted, "b")
-	require.Equal(t, uint64(0), u.stats().PktRecvLoss)
+	require.Equal(t, [][]uint32{{101, 200}}, u.naks)
+	require.Equal(t, uint64(100), u.stats().PktRecvLoss)
 }

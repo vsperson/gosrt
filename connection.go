@@ -915,7 +915,9 @@ func (c *srtConn) handleDataPacket(p packet.Packet) {
 	c.log("data:recv:dump", func() string { return p.Dump() })
 
 	// As libsrt, packets that can't be decrypted and unencrypted packets on an encrypted
-	// connection are dropped.
+	// connection are ignored as if they had never been received. If such a packet takes the
+	// place of a packet that hasn't arrived yet, the gap is detected and the retransmission
+	// is requested as usual. A forged packet can't take the place of the real one this way.
 	undecrypted := false
 
 	c.cryptoLock.Lock()
@@ -937,15 +939,10 @@ func (c *srtConn) handleDataPacket(p packet.Packet) {
 		c.statisticsLock.Unlock()
 
 		c.log("data:recv:undecrypted", func() string {
-			return fmt.Sprintf("dropped packet %d, it can't be decrypted", header.PacketSequenceNumber.Val())
+			return fmt.Sprintf("ignored packet %d, it can't be decrypted", header.PacketSequenceNumber.Val())
 		})
 
-		// The packet holds its place in the sequence, it is neither reported as missing nor delivered
-		if dropper, ok := c.recv.(congestion.ReceiverPacketDropper); ok {
-			dropper.PushDropped(p)
-		} else {
-			p.Decommission()
-		}
+		p.Decommission()
 
 		return
 	}
