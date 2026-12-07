@@ -35,6 +35,7 @@ type ReceiveConfig struct {
 // receiver implements the Receiver interface
 type receiver struct {
 	maxSeenSequenceNumber       circular.Number
+	maxArrivedSequenceNumber    circular.Number // The highest sequence number of any packet that arrived, for the loss statistics
 	lastACKSequenceNumber       circular.Number
 	lastDeliveredSequenceNumber circular.Number
 	packetList                  *list.List
@@ -95,6 +96,7 @@ type receiver struct {
 func NewReceiver(config ReceiveConfig) congestion.Receiver {
 	r := &receiver{
 		maxSeenSequenceNumber:       config.InitialSequenceNumber.Dec(),
+		maxArrivedSequenceNumber:    config.InitialSequenceNumber.Dec(),
 		lastACKSequenceNumber:       config.InitialSequenceNumber.Dec(),
 		lastDeliveredSequenceNumber: config.InitialSequenceNumber.Dec(),
 		packetList:                  list.New(),
@@ -307,6 +309,8 @@ func (r *receiver) push(pkt packet.Packet, dropped bool) {
 	//  5.1.2. SRT's Default LiveCC Algorithm
 	r.avgPayloadSize = 0.875*r.avgPayloadSize + 0.125*float64(pktLen)
 
+	r.arrived(pkt.Header().PacketSequenceNumber)
+
 	if pkt.Header().PacketSequenceNumber.Lte(r.lastDeliveredSequenceNumber) || pkt.Header().PacketSequenceNumber.Lte(r.lastACKSequenceNumber) {
 		// Too old, because up until r.lastDeliveredSequenceNumber we already delivered, or up until
 		// r.lastACKSequenceNumber we already acknowledged. E.g. a retransmission of a packet that arrived
@@ -359,15 +363,7 @@ func (r *receiver) push(pkt packet.Packet, dropped bool) {
 
 		return
 	} else {
-		// Too far ahead, there are some missing sequence numbers.
-		// The distance is one more than the actual missing packets.
-		missing := uint64(pkt.Header().PacketSequenceNumber.Distance(r.maxSeenSequenceNumber)) - 1
-
-		// As libsrt, count the missing packets as loss right away, regardless whether they
-		// are lost or only reordered.
-		r.statistics.PktLoss += missing
-		r.statistics.ByteLoss += missing * uint64(r.avgPayloadSize)
-
+		// Too far ahead, there are some missing sequence numbers. They are counted as loss in arrived.
 		// The NAK is sent immediately or, with a reorder tolerance, after that many more packets arrived.
 		r.registerLoss(r.maxSeenSequenceNumber.Inc(), pkt.Header().PacketSequenceNumber.Dec())
 
@@ -422,6 +418,45 @@ func (r *receiver) push(pkt packet.Packet, dropped bool) {
 	r.packetList.PushBack(pkt)
 
 	r.inserted(true)
+}
+
+// PushIgnored counts a packet that arrived, but is otherwise ignored, e.g. because it could not be decrypted.
+func (r *receiver) PushIgnored(pkt packet.Packet) {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+
+	if pkt == nil {
+		return
+	}
+
+	pktLen := pkt.Len()
+
+	r.rate.packets++
+	r.rate.bytes += pktLen
+
+	r.statistics.Pkt++
+	r.statistics.Byte += pktLen
+
+	r.arrived(pkt.Header().PacketSequenceNumber)
+
+	pkt.Decommission()
+}
+
+// arrived counts the loss by the arrival of the packets, as libsrt does. If the sequence number of an arriving
+// packet jumps ahead, the packets in between are counted as loss right away, regardless whether they are lost
+// or only reordered, and regardless whether the arriving packet is accepted. The caller must hold the lock.
+func (r *receiver) arrived(sequenceNumber circular.Number) {
+	if !sequenceNumber.Gt(r.maxArrivedSequenceNumber) {
+		return
+	}
+
+	// The distance is one more than the actual missing packets
+	missing := uint64(sequenceNumber.Distance(r.maxArrivedSequenceNumber)) - 1
+
+	r.statistics.PktLoss += missing
+	r.statistics.ByteLoss += missing * uint64(r.avgPayloadSize)
+
+	r.maxArrivedSequenceNumber = sequenceNumber
 }
 
 // markDropped marks a packet in the queue as dropped. As libsrt, it is counted as dropped right away.

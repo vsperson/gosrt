@@ -71,6 +71,16 @@ type ReceiverPacketDropper interface {
 	PushDropped(pkt packet.Packet)
 }
 
+// ReceiverPacketIgnorer is optionally implemented by receivers that take packets into account that arrived,
+// but are ignored as if they had never been received, e.g. because they could not be decrypted. Existing
+// Receiver implementations do not need to implement it.
+type ReceiverPacketIgnorer interface {
+	// PushIgnored counts a received packet that is otherwise ignored. It doesn't take a place in the sequence,
+	// i.e. a later packet with the same sequence number is accepted and a gap is reported as missing, but as
+	// in libsrt, it counts for the received packets and the loss.
+	PushIgnored(pkt packet.Packet)
+}
+
 // SendStats are collected statistics from a sender
 type SendStats struct {
 	Pkt  uint64 // Sent packets in total

@@ -102,9 +102,10 @@ func TestUndecryptedPacketIsIgnored(t *testing.T) {
 	require.Equal(t, uint64(2), s.PktRecvUndecrypt)
 	require.Equal(t, uint64(0), s.PktRecvDrop)
 
-	// They are treated as never received: the gap is reported and holds the ACK
+	// They are treated as never received: the gap is reported and holds the ACK. As in libsrt, they
+	// arrived, so they are not counted as loss.
 	require.Equal(t, [][]uint32{{101, 102}}, u.naks)
-	require.Equal(t, uint64(2), s.PktRecvLoss)
+	require.Equal(t, uint64(0), s.PktRecvLoss)
 
 	u.recv.Tick(1000)
 	require.Equal(t, uint32(101), u.ack)
@@ -177,8 +178,8 @@ func TestUndecryptedPacketsOnly(t *testing.T) {
 	require.Equal(t, uint64(100), u.stats().PktRecvUndecrypt)
 	require.Equal(t, uint64(101), u.stats().PktRecv)
 
-	// The next packet reveals the gap
+	// The next packet reveals the gap. As in libsrt, the packets arrived, so they are not counted as loss.
 	u.push(201, packet.EvenKeyEncrypted, "b")
 	require.Equal(t, [][]uint32{{101, 200}}, u.naks)
-	require.Equal(t, uint64(100), u.stats().PktRecvLoss)
+	require.Equal(t, uint64(0), u.stats().PktRecvLoss)
 }

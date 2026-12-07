@@ -1261,6 +1261,82 @@ func TestRecvPushDroppedFillsGap(t *testing.T) {
 	require.Equal(t, uint64(0), recv.statistics.PktBuf)
 }
 
+func TestRecvPushIgnored(t *testing.T) {
+	nakList := [][]uint32{}
+	numbers := []uint32{}
+	recv := mockLiveRecv(
+		nil,
+		func(list []circular.Number) {
+			l := []uint32{}
+			for _, n := range list {
+				l = append(l, n.Val())
+			}
+			nakList = append(nakList, l)
+		},
+		func(p packet.Packet) {
+			numbers = append(numbers, p.Header().PacketSequenceNumber.Val())
+		},
+	)
+
+	addr, _ := net.ResolveIPAddr("ip", "127.0.0.1")
+
+	push := func(i uint32, ignored bool) {
+		p := packet.NewPacket(addr)
+		p.Header().PacketSequenceNumber = circular.New(i, packet.MAX_SEQUENCENUMBER)
+		p.Header().PktTsbpdTime = 1000
+		p.SetData([]byte("abcd"))
+
+		if ignored {
+			recv.PushIgnored(p)
+		} else {
+			recv.Push(p)
+		}
+	}
+
+	push(0, false)
+	push(1, true)
+	push(2, true)
+
+	// The ignored packets are counted as received, but they don't take a place in the sequence
+	require.Equal(t, uint64(3), recv.statistics.Pkt)
+	require.Equal(t, uint64(12), recv.statistics.Byte)
+	require.Equal(t, uint64(1), recv.statistics.PktBuf)
+	require.Empty(t, nakList)
+
+	// The next packet reveals the gap, but as in libsrt the ignored packets arrived and are not counted as loss
+	push(3, false)
+	require.Equal(t, [][]uint32{{1, 2}}, nakList)
+	require.Equal(t, uint64(0), recv.statistics.PktLoss)
+
+	// A real packet with the same sequence number fills the gap
+	push(1, false)
+	push(2, false)
+	recv.Tick(2000)
+	require.Equal(t, []uint32{0, 1, 2, 3}, numbers)
+	require.Equal(t, uint64(0), recv.statistics.PktLoss)
+	require.Equal(t, uint64(0), recv.statistics.PktDrop)
+}
+
+func TestRecvLossAfterDrop(t *testing.T) {
+	recv := mockLiveRecv(nil, nil, nil)
+
+	addr, _ := net.ResolveIPAddr("ip", "127.0.0.1")
+
+	push := func(i uint32) {
+		p := packet.NewPacket(addr)
+		p.Header().PacketSequenceNumber = circular.New(i, packet.MAX_SEQUENCENUMBER)
+		p.Header().PktTsbpdTime = 1000
+		recv.Push(p)
+	}
+
+	push(0)
+	recv.Drop(circular.New(1, packet.MAX_SEQUENCENUMBER), circular.New(5, packet.MAX_SEQUENCENUMBER))
+
+	// As in libsrt, the packets that didn't arrive are counted as loss, even if the sender dropped them
+	push(6)
+	require.Equal(t, uint64(5), recv.statistics.PktLoss)
+}
+
 func TestRecvPushDroppedLateCopies(t *testing.T) {
 	ack := uint32(0)
 	numbers := []uint32{}

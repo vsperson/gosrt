@@ -942,7 +942,11 @@ func (c *srtConn) handleDataPacket(p packet.Packet) {
 			return fmt.Sprintf("ignored packet %d, it can't be decrypted", header.PacketSequenceNumber.Val())
 		})
 
-		p.Decommission()
+		if ignorer, ok := c.recv.(congestion.ReceiverPacketIgnorer); ok {
+			ignorer.PushIgnored(p)
+		} else {
+			p.Decommission()
+		}
 
 		return
 	}
